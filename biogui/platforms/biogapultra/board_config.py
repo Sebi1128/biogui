@@ -16,6 +16,12 @@ Runtime communication medium for BioGAP-Ultra (SET_BOARD_CONFIG, opcode 52).
   where 52 is not a command and reaches the WULPUS raw-config path.
   Exception: a board this BioGUI session moved off BLE gets ``[52, BLE]``
   when BLE is chosen again (see ``needs_ble_restore``)
+- USB: the board's own USB serial port (CDC-ACM) instead of the dongle. It
+  sends the same bytes as the dongle, so the "ble" interfaces are used
+  unchanged. A USB byte stream has no message boundaries, so every command
+  goes out SLIP-framed (``slip_frame``). ``[52, USB, exg]`` is the first
+  startSeq item (no handshake at OK: closing the port drops USB on the
+  board), and stopSeq ends with ``[52, BLE, exg]``
 - Medium / preview flag stored in sigInfo extras
 
 Board config dict (``dataSourceConfig["boardConfig"]``):
@@ -45,6 +51,7 @@ from biogui.platforms.biogapultra.connectivity_commands import (
     MEDIUM_SD,
     MEDIUM_SD_BLE,
     MEDIUM_SD_BLE_PREVIEW,
+    MEDIUM_USB,
     MEDIUM_WIFI,
     SET_BOARD_CONFIG,
     SET_BOARD_CONFIG_REPLY,
@@ -72,10 +79,23 @@ MEDIUM_NAMES: dict[int, str] = {
     MEDIUM_SD: "sd",
     MEDIUM_SD_BLE: "sd_ble",
     MEDIUM_SD_BLE_PREVIEW: "sd_ble_preview",
+    MEDIUM_USB: "usb",
 }
 
 # Delay after the 52 item in startSeq [s]
 START_SEQ_DELAY_S = 0.1
+# USB: delay before [52, BLE] at the end of stopSeq, so the streams have
+# stopped (52 is accepted only while idle) [s]
+STOP_SEQ_RESTORE_DELAY_S = 0.3
+# The board's own USB device. The BLE dongle and MCUboot enumerate as
+# 0x1915 / 0x520F, so the PID tells the board's port apart.
+USB_VID = 0x1915
+USB_PID = 0x5B10
+# SLIP (RFC 1055)
+SLIP_END = 0xC0
+SLIP_ESC = 0xDB
+SLIP_ESC_END = 0xDC
+SLIP_ESC_ESC = 0xDD
 # Reply wait: SD bring-up ~3-4 s
 REPLY_TIMEOUT_S = 10.0
 REPLY_LEN = 3
@@ -140,7 +160,7 @@ def is_biogapultra_path(path: Path | str | None) -> bool:
 
 
 def interface_kind(medium: int) -> str:
-    """Interface flavour per medium: BLE and SD -> "ble", WiFi -> "wifi"."""
+    """Interface flavour per medium: BLE, SD and USB -> "ble", WiFi -> "wifi"."""
     return "wifi" if medium == MEDIUM_WIFI else "ble"
 
 
@@ -181,16 +201,18 @@ def exg_for(modalities: set[str] | frozenset[str]) -> int:
 
 
 def medium_for(choice: str, preview: bool) -> int:
-    """Dialog choice ("ble" | "wifi" | "sd") -> firmware medium value."""
+    """Dialog choice ("ble" | "usb" | "wifi" | "sd") -> firmware medium value."""
     if choice == "wifi":
         return MEDIUM_WIFI
+    if choice == "usb":
+        return MEDIUM_USB
     if choice == "sd":
         return MEDIUM_SD_BLE_PREVIEW if preview else MEDIUM_SD
     return MEDIUM_BLE
 
 
 def is_dongle_medium(medium: int) -> bool:
-    """BLE-dongle data source (BLE, SD*), not WiFi/TCP."""
+    """Serial data source (dongle for BLE / SD*, the board's own port for USB), not WiFi/TCP."""
     return medium != MEDIUM_WIFI
 
 
@@ -228,7 +250,7 @@ def needs_ble_restore(port: str, medium: int) -> bool:
 
 
 def sends_board_config_in_start_seq(medium: int) -> bool:
-    """52 as first startSeq item: SD media over the dongle (not BLE, not WiFi/TCP)."""
+    """52 as first startSeq item: SD media over the dongle, and USB (not BLE, not WiFi/TCP)."""
     return sends_board_config(medium) and is_dongle_medium(medium)
 
 
@@ -268,6 +290,69 @@ def with_board_config(seq: list[bytes | float], medium: int, exg: int) -> list[b
     return [board_config_cmd(medium, exg), START_SEQ_DELAY_S, *seq]
 
 
+def slip_frame(payload: bytes) -> bytes:
+    """One command as a SLIP frame: END, payload (END/ESC escaped), END."""
+    body = (
+        bytes(payload)
+        .replace(bytes([SLIP_ESC]), bytes([SLIP_ESC, SLIP_ESC_ESC]))
+        .replace(bytes([SLIP_END]), bytes([SLIP_ESC, SLIP_ESC_END]))
+    )
+    return bytes([SLIP_END]) + body + bytes([SLIP_END])
+
+
+def slip_unframe(frame: bytes) -> bytes | None:
+    """Payload of one complete SLIP frame, or None if ``frame`` is not one."""
+    if len(frame) < 2 or frame[0] != SLIP_END or frame[-1] != SLIP_END:
+        return None
+    out = bytearray()
+    escaped = False
+    for b in frame[1:-1]:
+        if escaped:
+            if b == SLIP_ESC_END:
+                out.append(SLIP_END)
+            elif b == SLIP_ESC_ESC:
+                out.append(SLIP_ESC)
+            else:
+                return None
+            escaped = False
+        elif b == SLIP_ESC:
+            escaped = True
+        elif b == SLIP_END:
+            return None
+        else:
+            out.append(b)
+    return None if escaped else bytes(out)
+
+
+def _slip_seq(seq: list[bytes | float]) -> list[bytes | float]:
+    return [slip_frame(c) if isinstance(c, (bytes, bytearray)) else c for c in seq]
+
+
+def _usb_unwrapped(module: InterfaceModule) -> tuple[list[bytes | float], list[bytes | float]]:
+    """
+    (startSeq, stopSeq) without an earlier USB wrapping, so apply_board_config
+    stays idempotent and a USB module can be reconfigured to another medium.
+    A USB-wrapped startSeq starts with SLIP-framed [52, USB, exg].
+    """
+    start, stop = list(module.startSeq), list(module.stopSeq)
+    first = start[0] if start and isinstance(start[0], (bytes, bytearray)) else b""
+    cmd = slip_unframe(first)
+    if cmd is None or not _is_board_config_cmd(cmd) or cmd[1] != MEDIUM_USB:
+        return start, stop
+
+    def unwrap(item: bytes | float) -> bytes | float:
+        payload = slip_unframe(item) if isinstance(item, (bytes, bytearray)) else None
+        return item if payload is None else payload
+
+    start, stop = [unwrap(c) for c in start], [unwrap(c) for c in stop]
+    # Trailing [52, BLE, exg] + its delay
+    if stop and _is_board_config_cmd(stop[-1]):
+        stop.pop()
+        if stop and isinstance(stop[-1], float):
+            stop.pop()
+    return start, stop
+
+
 def default_board_config(modalities: set[str] | frozenset[str] = frozenset()) -> dict:
     return {
         "medium": MEDIUM_BLE,
@@ -282,7 +367,9 @@ def default_board_config(modalities: set[str] | frozenset[str] = frozenset()) ->
 def apply_board_config(module: InterfaceModule, board_cfg: dict | None) -> InterfaceModule:
     """
     New InterfaceModule with:
-    - startSeq: [52, medium, exg] + delay first (SD media only, never BLE)
+    - startSeq: [52, medium, exg] + delay first (SD media and USB, never BLE)
+    - USB only: stopSeq ends with a delay + [52, BLE, exg], and every command
+      of both sequences is SLIP-framed
     - startReply: (0x34, 3) so the serial worker drops the reply (only if 52 is sent)
     - sigInfo extras: biogap_medium / biogap_preview
     Idempotent. board_cfg None -> BLE default (old flows stay valid).
@@ -294,9 +381,15 @@ def apply_board_config(module: InterfaceModule, board_cfg: dict | None) -> Inter
         extras = sig.setdefault("extras", {"type": "time-series"})
         extras["biogap_medium"] = MEDIUM_NAMES.get(medium, str(medium))
         extras["biogap_preview"] = medium == MEDIUM_SD_BLE_PREVIEW
+    start, stop = _usb_unwrapped(module)
+    start = with_board_config(start, medium, exg)
+    if medium == MEDIUM_USB:
+        stop = [*stop, STOP_SEQ_RESTORE_DELAY_S, board_config_cmd(MEDIUM_BLE, exg)]
+        start, stop = _slip_seq(start), _slip_seq(stop)
     return dataclasses.replace(
         module,
-        startSeq=with_board_config(module.startSeq, medium, exg),
+        startSeq=start,
+        stopSeq=stop,
         sigInfo=sig_info,
         startReply=(SET_BOARD_CONFIG_REPLY, REPLY_LEN) if sends_board_config_in_start_seq(medium) else None,
     )
@@ -321,7 +414,7 @@ class HandshakeResult:
 
 
 def find_reply(buf: bytes) -> tuple[int, int] | None:
-    """First plausible [0x34, result 1..4, medium 1..5] in buf."""
+    """First plausible [0x34, result 1..4, known medium] in buf."""
     for i in range(len(buf) - REPLY_LEN + 1):
         if (
             buf[i] == SET_BOARD_CONFIG_REPLY
@@ -438,3 +531,25 @@ class QtDonglePort:
     def close(self) -> None:
         if self._port.isOpen():
             self._port.close()
+
+
+# ── USB port ───────────────────────────────────────────────────────────────
+
+def usb_ports(infos=None) -> list[str]:
+    """
+    Names of the serial ports that are BioGAP boards on USB (USB_VID / USB_PID).
+
+    ``infos``: QSerialPortInfo-like objects (default: all available ports).
+    """
+    if infos is None:
+        from PySide6.QtSerialPort import QSerialPortInfo
+
+        infos = QSerialPortInfo.availablePorts()
+    return [
+        p.portName()
+        for p in infos
+        if p.hasVendorIdentifier()
+        and p.hasProductIdentifier()
+        and p.vendorIdentifier() == USB_VID
+        and p.productIdentifier() == USB_PID
+    ]

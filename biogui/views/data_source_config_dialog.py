@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPushButton,
     QWidget,
 )
 
@@ -340,6 +341,7 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
 
     _BIOGAP_MEDIA = (
         ("Serial port (BLE dongle)", "ble"),
+        ("USB cable (direct)", "usb"),
         ("Wi-Fi", "wifi"),
         ("SD card", "sd"),
     )
@@ -366,6 +368,12 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
 
         self.biogapDonglePortComboBox = QComboBox(box)
         form.addRow("BLE dongle port:", self.biogapDonglePortComboBox)
+
+        # USB: the board's own port is picked in the serial widget below
+        self.biogapFindUsbPortButton = QPushButton("Find board port", box)
+        self.biogapFindUsbPortButton.clicked.connect(self._biogapFindUsbPort)
+        form.addRow("Board USB port:", self.biogapFindUsbPortButton)
+        self._biogapUsbPorts: list[str] = []
 
         # Ticks: only modalities some interface declares
         declared = set().union(*(e.modalities for e in self._biogapCatalog)) if self._biogapCatalog else set()
@@ -418,7 +426,7 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
             self.fileSavingGroupBox.setEnabled(True)
 
     def _biogapSyncDataSource(self) -> None:
-        """BLE / SD -> Serial port (dongle); Wi-Fi -> TCP client (ESP SoftAP)."""
+        """BLE / SD -> Serial port (dongle); USB -> Serial port (board); Wi-Fi -> TCP client."""
         target = (
             data_sources.DataSourceType.TCPCLIENT
             if self._biogapChoice() == "wifi"
@@ -439,6 +447,9 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
             self.biogapDonglePortComboBox.addItems(
                 [p.portName() for p in QSerialPortInfo.availablePorts()]
             )
+        self._biogapForm.setRowVisible(self.biogapFindUsbPortButton, choice == "usb")
+        if choice == "usb":
+            self._biogapFindUsbPort()
 
         # SD only: no stream data -> no .bio
         if sdOnly:
@@ -454,6 +465,14 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
             mode = "SD + BLE preview: full data on SD; a saved .bio holds the preview only."
         elif choice == "sd":
             mode = "SD only: recording to SD. No stream data, no .bio file."
+        elif choice == "usb":
+            mode = (
+                f"USB: stream over the board's own USB port ({', '.join(self._biogapUsbPorts)}), "
+                "no dongle. The board returns to BLE at stop."
+                if self._biogapUsbPorts
+                else "USB: no BioGAP board found on USB. Connect the cable, then press "
+                "Find board port."
+            )
         else:
             mode = "BLE: stream over the dongle."
         if not error:
@@ -461,6 +480,19 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
             if board_config.is_biogapultra_path(interfacePath):
                 error = f"Interface: {Path(interfacePath).stem.replace('interface_', '')}"
         self.biogapStatusLabel.setText(f"{mode}\n{error}" if error else mode)
+
+    def _biogapFindUsbPort(self) -> None:
+        """USB: rescan the serial widget's ports and select a board port in it."""
+        widget = self._configWidget
+        if not isinstance(widget, data_sources.SerialConfigWidget):
+            return
+        current = widget.serialPortsComboBox.currentText()
+        widget.rescanSerialPortsButton.click()
+        ports = board_config.usb_ports()
+        self._biogapUsbPorts = ports
+        if ports:
+            widget.prefill({"serialPortName": current if current in ports else ports[0]})
+        self._biogapUpdateStatus()
 
     def _onBiogapMediumChanged(self, _index: int) -> None:
         self._biogapSyncDataSource()
@@ -512,7 +544,14 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
         else:
             portName = dataSourceConfig.get("serialPortName", "")
             baudRate = dataSourceConfig.get("baudRate", 115200)
-        if not portName:
+        if medium == board_config.MEDIUM_USB:
+            # SLIP-framed commands sent to the dongle would reach the board as raw config bytes
+            if portName not in board_config.usb_ports():
+                return None, (
+                    f'"{portName}" is not a BioGAP board on USB. Connect the board\'s USB '
+                    "cable, press Find board port and select the board's port."
+                )
+        elif not portName:
             return None, "Select the BLE dongle serial port."
         return {
             "medium": medium,
@@ -761,9 +800,12 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
                 self._dataSourceConfig["filePath"] = filePath.with_name(filePath.name + "_preview")
 
         # BLE: no 52, no port opened at OK (same as before; safe with old fw),
-        # unless this session moved the board off BLE: then [52, BLE] switches it back
-        if not board_config.sends_board_config(medium) and not board_config.needs_ble_restore(
-            boardCfg["donglePort"], medium
+        # unless this session moved the board off BLE: then [52, BLE] switches it back.
+        # USB: no handshake either; [52, USB] is the first startSeq item, because
+        # the board drops USB when the port is closed after a handshake.
+        if medium == board_config.MEDIUM_USB or (
+            not board_config.sends_board_config(medium)
+            and not board_config.needs_ble_restore(boardCfg["donglePort"], medium)
         ):
             self._dataSourceConfig["boardConfig"] = boardCfg
             return True
@@ -845,6 +887,7 @@ class DataSourceConfigDialog(QDialog, Ui_DataSourceConfigDialog):
         medium = boardCfg["medium"]
         choice = (
             "wifi" if medium == board_config.MEDIUM_WIFI
+            else "usb" if medium == board_config.MEDIUM_USB
             else "sd" if medium in (
                 board_config.MEDIUM_SD, board_config.MEDIUM_SD_BLE, board_config.MEDIUM_SD_BLE_PREVIEW
             )

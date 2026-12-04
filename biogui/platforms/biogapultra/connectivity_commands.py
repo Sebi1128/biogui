@@ -69,6 +69,8 @@ CHANGE_FPS_MMWAVE = 51
 #   - accepted only while idle (no stream running)
 #   - SD bring-up can take ~3-4 s before the reply
 #   - WiFi: sent over the BLE dongle; start/stop then go over TCP
+#   - USB: sent SLIP-framed on the board's own USB serial port, as the
+#     first startSeq item; replies come back on the channel the command came from
 SET_BOARD_CONFIG = 52
 SET_BOARD_CONFIG_REPLY = 0x34
 
@@ -77,6 +79,7 @@ MEDIUM_WIFI = 2
 MEDIUM_SD = 3
 MEDIUM_SD_BLE = 4           # SD + full BLE stream
 MEDIUM_SD_BLE_PREVIEW = 5   # SD gets everything, BLE a thinned preview
+MEDIUM_USB = 6              # stream over the board's own USB (CDC-ACM), SLIP commands
 
 EXG_EMG = 1                 # exg: WiFi power sequencing only
 EXG_EEG = 2
